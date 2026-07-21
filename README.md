@@ -1,6 +1,6 @@
 # Object Detection System
 
-A multi-object detection application for images, uploaded videos, and live browser-camera feeds. It is built with Python, YOLOv8, OpenCV, NumPy, and Streamlit.
+A multi-object detection application for images, uploaded videos, live browser-camera feeds, continuous remote stream URLs, and automatically refreshed public traffic-camera clips. It is built with Python, YOLOv8, OpenCV, NumPy, and Streamlit.
 
 **Designed and developed by Kedhar**
 
@@ -10,6 +10,9 @@ A multi-object detection application for images, uploaded videos, and live brows
 - Supports images: JPG, JPEG, PNG, and WEBP
 - Supports videos: MP4, AVI, MOV, MKV, and WEBM
 - Provides live webcam detection through the browser
+- Connects continuously to authorised HLS, RTSP, RTSPS, and MJPEG/HTTP stream URLs
+- Automatically fetches and analyses selectable public London traffic-camera clips
+- Loops the newest detected clip continuously and checks for updates every 1, 2, or 5 minutes
 - Shows class labels, confidence scores, counts, and processing statistics
 - Allows confidence threshold, IoU threshold, model, and class filtering
 - Downloads processed images and videos
@@ -80,6 +83,14 @@ Choose **Video**, upload a supported video, select **Process video**, wait for a
 
 Choose **Live Camera**, select **START**, and allow camera permission in the browser. Use HTTPS when the application is deployed publicly because most browsers require a secure origin for camera access.
 
+### Public Cameras
+
+Choose **Public Cameras**, select an available London camera and an update interval. The app automatically retrieves the latest short near-live clip, detects objects in sampled frames, and displays the result as a continuously looping animation. It checks for a newer source clip without requiring a manual upload. Public road imagery is supplied by Transport for London JamCams and is processed temporarily without being stored by the application.
+
+### Live Stream URL
+
+Choose **Live Stream URL**, paste an authorised direct HLS (`.m3u8`), RTSP, RTSPS, or MJPEG/HTTP stream URL, and select **Start continuous detection**. The app reads fresh frames from the remote source and applies YOLOv8 continuously until **Stop stream** is selected. Normal webpages and YouTube watch-page URLs are not direct video streams. The public deployment blocks localhost, private-network addresses, and URLs containing credentials.
+
 ## Streamlit Community Cloud deployment
 
 1. Upload the complete project to a GitHub repository.
@@ -100,6 +111,11 @@ The included pretrained model recognizes common COCO objects. To detect a specia
 - Video processing is CPU-intensive; a GPU makes it much faster.
 - Do not use this demonstration as the only decision system for safety-critical tasks.
 - Only process recordings when you have permission from the people involved.
+- Public-camera feeds can be delayed, unavailable, relocated, or discontinued by their provider.
+- Continuous URL streams must be publicly reachable from the deployed server and can stop when their provider changes or restricts the source.
+- Only connect to streams that you own or have permission to process. Do not enter camera passwords into the public application.
+- TfL exposes short near-live public clips, not an uninterrupted real-time stream; the app loops the newest clip until the next source update is available.
+- The public-camera mode performs object detection only; it does not identify people or use face recognition.
 
 ## Ownership
 
