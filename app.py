@@ -5,10 +5,12 @@ Created by Kedhar.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import tempfile
 import time
 import urllib.request
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -107,20 +109,96 @@ def show_counts(class_counts: dict[str, int]) -> None:
         columns[index % len(columns)].metric(class_name.title(), count)
 
 
-def fetch_public_camera(camera_id: str) -> np.ndarray:
-    """Fetch the current public TfL JamCam image as a BGR array."""
+def fetch_public_camera_clip(camera_id: str) -> bytes:
+    """Fetch the newest short public TfL JamCam MP4 clip."""
 
     cache_buster = int(time.time())
-    image_url = f"{TFL_CAMERA_ROOT}/{camera_id}.jpg?t={cache_buster}"
+    video_url = f"{TFL_CAMERA_ROOT}/{camera_id}.mp4?t={cache_buster}"
     request = urllib.request.Request(
-        image_url,
+        video_url,
         headers={"User-Agent": "Kedhar-Object-Detection-System/1.0"},
     )
-    with urllib.request.urlopen(request, timeout=15) as response:
-        image_bytes = response.read()
+    with urllib.request.urlopen(request, timeout=25) as response:
+        video_bytes = response.read()
 
-    image_rgb = np.asarray(Image.open(io.BytesIO(image_bytes)).convert("RGB"))
-    return cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR)
+    if len(video_bytes) < 1_000:
+        raise ValueError("The camera provider returned an empty video clip.")
+    return video_bytes
+
+
+def detect_public_camera_clip(
+    detector: ObjectDetector,
+    video_bytes: bytes,
+    confidence: float,
+    iou: float,
+    class_ids: list[int] | None,
+) -> tuple[bytes, dict[str, int | float | dict[str, int]]]:
+    """Turn a public MP4 into a compact, continuously looping detected GIF."""
+
+    target_fps = 4.0
+    max_output_frames = 36
+    frames: list[Image.Image] = []
+    aggregate_counts: Counter[str] = Counter()
+    total_detections = 0
+
+    with tempfile.TemporaryDirectory() as temp_directory:
+        input_path = Path(temp_directory) / "public_camera.mp4"
+        input_path.write_bytes(video_bytes)
+        capture = cv2.VideoCapture(str(input_path))
+
+        if not capture.isOpened():
+            raise ValueError("The latest public-camera clip could not be opened.")
+
+        source_fps = capture.get(cv2.CAP_PROP_FPS)
+        source_fps = source_fps if source_fps and source_fps > 0 else 25.0
+        frame_step = max(int(round(source_fps / target_fps)), 1)
+        frame_index = 0
+
+        try:
+            while len(frames) < max_output_frames:
+                success, frame_bgr = capture.read()
+                if not success:
+                    break
+
+                if frame_index % frame_step == 0:
+                    annotated_bgr, summary = detector.detect(
+                        frame_bgr,
+                        confidence=confidence,
+                        iou=iou,
+                        class_ids=class_ids,
+                    )
+                    annotated_rgb = cv2.cvtColor(
+                        annotated_bgr,
+                        cv2.COLOR_BGR2RGB,
+                    )
+                    frames.append(Image.fromarray(annotated_rgb))
+                    total_detections += summary.object_count
+                    aggregate_counts.update(summary.class_counts)
+
+                frame_index += 1
+        finally:
+            capture.release()
+
+    if len(frames) < 2:
+        raise ValueError("The provider did not return a moving camera clip.")
+
+    animation = io.BytesIO()
+    frames[0].save(
+        animation,
+        format="GIF",
+        save_all=True,
+        append_images=frames[1:],
+        duration=int(1_000 / target_fps),
+        loop=0,
+        optimize=True,
+        disposal=2,
+    )
+    return animation.getvalue(), {
+        "frames": len(frames),
+        "total_detections": total_detections,
+        "class_counts": dict(sorted(aggregate_counts.items())),
+        "playback_seconds": len(frames) / target_fps,
+    }
 
 
 def image_mode(
@@ -292,8 +370,8 @@ def public_camera_mode(
 ) -> None:
     st.subheader("Automatic public-camera detection")
     st.caption(
-        "Select a London traffic camera. The latest public frame is fetched "
-        "and analysed automatically—no manual upload needed."
+        "Select a London traffic camera. The newest public moving clip is "
+        "detected, looped continuously, and replaced automatically."
     )
 
     controls_a, controls_b = st.columns([2, 1])
@@ -303,58 +381,85 @@ def public_camera_mode(
         key="public_camera_location",
     )
     refresh_seconds = controls_b.selectbox(
-        "Refresh interval",
-        options=[15, 30, 60],
+        "Check for a newer clip",
+        options=[60, 120, 300],
         index=1,
-        format_func=lambda seconds: f"{seconds} seconds",
+        format_func=lambda seconds: (
+            f"{seconds // 60} minute" if seconds == 60 else f"{seconds // 60} minutes"
+        ),
         key="public_camera_refresh",
     )
     camera_id = PUBLIC_CAMERAS[camera_name]
 
     @st.fragment(run_every=refresh_seconds)
-    def render_latest_frame() -> None:
+    def render_latest_clip() -> None:
         try:
-            frame_bgr = fetch_public_camera(camera_id)
-            annotated_bgr, summary = detector.detect(
-                frame_bgr,
-                confidence=confidence,
-                iou=iou,
-                class_ids=class_ids,
+            with st.spinner("Checking for the newest moving clip…"):
+                source_video = fetch_public_camera_clip(camera_id)
+            source_fingerprint = hashlib.sha256(source_video).hexdigest()
+            settings_fingerprint = (
+                camera_id,
+                detector.model_path,
+                confidence,
+                iou,
+                tuple(class_ids or []),
+                source_fingerprint,
             )
-            captured_at = datetime.now(timezone.utc).strftime("%d %b %Y · %H:%M:%S UTC")
+            cached_clip = st.session_state.get("public_camera_detected_clip")
+
+            if not cached_clip or cached_clip["key"] != settings_fingerprint:
+                with st.spinner("Detecting objects across the moving clip…"):
+                    animation_bytes, stats = detect_public_camera_clip(
+                        detector,
+                        source_video,
+                        confidence=confidence,
+                        iou=iou,
+                        class_ids=class_ids,
+                    )
+                cached_clip = {
+                    "key": settings_fingerprint,
+                    "animation": animation_bytes,
+                    "stats": stats,
+                }
+                st.session_state["public_camera_detected_clip"] = cached_clip
+
+            animation_bytes = cached_clip["animation"]
+            stats = cached_clip["stats"]
+            checked_at = datetime.now(timezone.utc).strftime(
+                "%d %b %Y · %H:%M:%S UTC"
+            )
 
             st.image(
-                cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB),
-                caption=f"{camera_name} · checked {captured_at}",
+                animation_bytes,
+                caption=f"{camera_name} · moving detected clip · checked {checked_at}",
                 use_container_width=True,
             )
 
             metric_a, metric_b, metric_c = st.columns(3)
-            metric_a.metric("Objects in latest frame", summary.object_count)
-            metric_b.metric("Inference time", f"{summary.inference_ms:.0f} ms")
-            metric_c.metric("Automatic refresh", f"{refresh_seconds}s")
-            show_counts(summary.class_counts)
+            metric_a.metric("Analysed frames", int(stats["frames"]))
+            metric_b.metric("Detection events", int(stats["total_detections"]))
+            metric_c.metric("Next source check", f"{refresh_seconds // 60} min")
+            show_counts(stats["class_counts"])
 
-            encoded, buffer = cv2.imencode(".png", annotated_bgr)
-            if encoded:
-                st.download_button(
-                    "Download latest detected frame",
-                    data=buffer.tobytes(),
-                    file_name="kedhar_public_camera_detection.png",
-                    mime="image/png",
-                    use_container_width=True,
-                    key=f"download_public_{camera_id}",
-                )
+            st.download_button(
+                "Download moving detected clip",
+                data=animation_bytes,
+                file_name="kedhar_public_camera_detection.gif",
+                mime="image/gif",
+                use_container_width=True,
+                key=f"download_public_{camera_id}",
+            )
         except Exception as error:
             st.warning(
                 "This public camera is temporarily unavailable. Choose another "
                 f"location or try again shortly. Technical detail: {error}"
             )
 
-    render_latest_frame()
+    render_latest_clip()
     st.caption(
-        "Near-live road imagery supplied by Transport for London JamCams. "
-        "Frames are analysed temporarily and are not stored by this application."
+        "TfL supplies short near-live clips rather than a continuous public stream. "
+        "This app loops the newest clip without stopping and checks automatically "
+        "for the next one. Clips are processed temporarily and are not stored."
     )
     st.link_button(
         "TfL open-data information",
