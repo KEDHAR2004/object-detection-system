@@ -6,13 +6,16 @@ Created by Kedhar.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import io
+import socket
 import tempfile
 import time
 import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 import av
 import cv2
@@ -42,6 +45,7 @@ PUBLIC_CAMERAS = {
     "A406 Billet Underpass": "00002.00865",
 }
 TFL_CAMERA_ROOT = "https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk"
+SUPPORTED_STREAM_SCHEMES = {"http", "https", "rtsp", "rtsps"}
 
 
 st.set_page_config(
@@ -107,6 +111,86 @@ def show_counts(class_counts: dict[str, int]) -> None:
     columns = st.columns(min(len(class_counts), 4))
     for index, (class_name, count) in enumerate(class_counts.items()):
         columns[index % len(columns)].metric(class_name.title(), count)
+
+
+def validate_live_stream_url(stream_url: str) -> str:
+    """Validate a remote stream URL before the public server connects to it."""
+
+    cleaned_url = stream_url.strip()
+    if not cleaned_url:
+        raise ValueError("Enter a direct live-stream URL first.")
+    if len(cleaned_url) > 2_048 or any(character.isspace() for character in cleaned_url):
+        raise ValueError("The stream URL is not valid.")
+
+    parsed = urlparse(cleaned_url)
+    if parsed.scheme.lower() not in SUPPORTED_STREAM_SCHEMES:
+        raise ValueError("Use a direct HTTP, HTTPS, RTSP, or RTSPS stream URL.")
+    if not parsed.hostname:
+        raise ValueError("The stream URL must include a valid public hostname.")
+    if parsed.username or parsed.password:
+        raise ValueError(
+            "Do not place camera usernames or passwords in this public application."
+        )
+    if "youtube.com" in parsed.hostname.lower() or "youtu.be" in parsed.hostname.lower():
+        raise ValueError(
+            "A YouTube page is not a direct stream. Use an authorised HLS, RTSP, "
+            "or MJPEG URL instead."
+        )
+
+    try:
+        address_info = socket.getaddrinfo(parsed.hostname, parsed.port, type=socket.SOCK_STREAM)
+    except OSError as error:
+        raise ValueError("The stream hostname could not be resolved.") from error
+
+    resolved_addresses = {item[4][0] for item in address_info}
+    if not resolved_addresses:
+        raise ValueError("The stream hostname did not resolve to an address.")
+    for address in resolved_addresses:
+        address_value = ipaddress.ip_address(address)
+        if not address_value.is_global:
+            raise ValueError(
+                "Local, private, loopback, and link-local stream addresses are blocked "
+                "on the public app."
+            )
+
+    return cleaned_url
+
+
+def release_live_stream_capture() -> None:
+    """Release the session's remote capture, if one exists."""
+
+    capture = st.session_state.pop("live_stream_capture", None)
+    if capture is not None:
+        capture.release()
+    st.session_state.pop("live_stream_capture_url", None)
+
+
+def open_live_stream_capture(stream_url: str) -> cv2.VideoCapture:
+    """Open a remote stream with bounded connection and frame-read timeouts."""
+
+    parameters: list[int] = []
+    if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
+        parameters.extend([cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10_000])
+    if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
+        parameters.extend([cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5_000])
+
+    try:
+        if parameters:
+            capture = cv2.VideoCapture(stream_url, cv2.CAP_FFMPEG, parameters)
+        else:
+            capture = cv2.VideoCapture(stream_url)
+    except (cv2.error, TypeError):
+        capture = cv2.VideoCapture(stream_url)
+
+    if not capture.isOpened():
+        capture.release()
+        raise ValueError(
+            "The stream could not be opened. Confirm that it is a direct, public "
+            "HLS, RTSP, or MJPEG feed."
+        )
+
+    capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    return capture
 
 
 def fetch_public_camera_clip(camera_id: str) -> bytes:
@@ -233,11 +317,11 @@ def image_mode(
             )
 
         before, after = st.columns(2)
-        before.image(image_rgb, caption="Original image", use_container_width=True)
+        before.image(image_rgb, caption="Original image", width="stretch")
         after.image(
             cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB),
             caption="Detected objects",
-            use_container_width=True,
+            width="stretch",
         )
 
         metric_a, metric_b = st.columns(2)
@@ -362,6 +446,143 @@ def live_mode(
     )
 
 
+def live_stream_url_mode(
+    detector: ObjectDetector,
+    confidence: float,
+    iou: float,
+    class_ids: list[int] | None,
+) -> None:
+    st.subheader("Continuous live-stream URL detection")
+    st.caption(
+        "Connect to an authorised direct HLS (.m3u8), RTSP, RTSPS, or MJPEG/HTTP "
+        "stream and detect objects continuously—no uploaded clip required."
+    )
+
+    if "live_stream_running" not in st.session_state:
+        st.session_state.live_stream_running = False
+    if "live_stream_failures" not in st.session_state:
+        st.session_state.live_stream_failures = 0
+    if "live_stream_frames" not in st.session_state:
+        st.session_state.live_stream_frames = 0
+    if "live_stream_error" not in st.session_state:
+        st.session_state.live_stream_error = ""
+
+    st.text_input(
+        "Direct live-stream URL",
+        placeholder="https://example.org/live/stream.m3u8",
+        key="live_stream_url_input",
+        disabled=st.session_state.live_stream_running,
+        help=(
+            "This must be the video stream itself, not a normal webpage. Only use "
+            "streams that you own or have permission to process."
+        ),
+    )
+
+    start_column, stop_column = st.columns(2)
+    start_clicked = start_column.button(
+        "Start continuous detection",
+        type="primary",
+        use_container_width=True,
+        disabled=st.session_state.live_stream_running,
+    )
+    stop_clicked = stop_column.button(
+        "Stop stream",
+        use_container_width=True,
+        disabled=not st.session_state.live_stream_running,
+    )
+
+    if start_clicked:
+        try:
+            active_url = validate_live_stream_url(
+                st.session_state.get("live_stream_url_input", "")
+            )
+            release_live_stream_capture()
+            st.session_state.live_stream_active_url = active_url
+            st.session_state.live_stream_running = True
+            st.session_state.live_stream_failures = 0
+            st.session_state.live_stream_frames = 0
+            st.session_state.live_stream_error = ""
+            st.rerun()
+        except ValueError as error:
+            st.session_state.live_stream_error = str(error)
+
+    if stop_clicked:
+        release_live_stream_capture()
+        st.session_state.live_stream_running = False
+        st.session_state.live_stream_failures = 0
+        st.session_state.live_stream_error = ""
+        st.rerun()
+
+    if st.session_state.live_stream_error:
+        st.error(st.session_state.live_stream_error)
+
+    refresh_interval = 0.25 if st.session_state.live_stream_running else None
+
+    @st.fragment(run_every=refresh_interval)
+    def render_live_stream_frame() -> None:
+        if not st.session_state.live_stream_running:
+            st.info("Enter a direct stream URL and select Start continuous detection.")
+            return
+
+        active_url = st.session_state.get("live_stream_active_url", "")
+        try:
+            capture = st.session_state.get("live_stream_capture")
+            capture_url = st.session_state.get("live_stream_capture_url")
+            if capture is None or capture_url != active_url or not capture.isOpened():
+                release_live_stream_capture()
+                with st.spinner("Connecting to the live stream…"):
+                    capture = open_live_stream_capture(active_url)
+                st.session_state.live_stream_capture = capture
+                st.session_state.live_stream_capture_url = active_url
+
+            success, frame_bgr = capture.read()
+            if not success or frame_bgr is None:
+                release_live_stream_capture()
+                st.session_state.live_stream_failures += 1
+                if st.session_state.live_stream_failures >= 3:
+                    st.session_state.live_stream_running = False
+                    st.session_state.live_stream_error = (
+                        "The stream stopped returning frames after three reconnection "
+                        "attempts. Check the URL or try another authorised source."
+                    )
+                    st.rerun()
+                st.warning("The source paused. Reconnecting automatically…")
+                return
+
+            st.session_state.live_stream_failures = 0
+            annotated_bgr, summary = detector.detect(
+                frame_bgr,
+                confidence=confidence,
+                iou=iou,
+                class_ids=class_ids,
+            )
+            st.session_state.live_stream_frames += 1
+            checked_at = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+
+            st.image(
+                cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB),
+                caption=f"Continuous detected stream · latest frame {checked_at}",
+                width="stretch",
+            )
+            metric_a, metric_b, metric_c = st.columns(3)
+            metric_a.metric("Objects in frame", summary.object_count)
+            metric_b.metric("Inference time", f"{summary.inference_ms:.0f} ms")
+            metric_c.metric("Session frames", st.session_state.live_stream_frames)
+            show_counts(summary.class_counts)
+        except Exception as error:
+            release_live_stream_capture()
+            st.session_state.live_stream_running = False
+            st.session_state.live_stream_error = f"Live-stream processing stopped: {error}"
+            st.rerun()
+
+    render_live_stream_frame()
+    st.caption(
+        "Use YOLOv8 Nano for the smoothest CPU performance. Stream speed depends on "
+        "the source, network, server limits, and model inference time. Private LAN "
+        "cameras are not reachable from Streamlit Community Cloud."
+    )
+
+
 def public_camera_mode(
     detector: ObjectDetector,
     confidence: float,
@@ -432,7 +653,7 @@ def public_camera_mode(
             st.image(
                 animation_bytes,
                 caption=f"{camera_name} · moving detected clip · checked {checked_at}",
-                use_container_width=True,
+                width="stretch",
             )
 
             metric_a, metric_b, metric_c = st.columns(3)
@@ -473,7 +694,7 @@ st.markdown(
     <section class="hero">
         <div class="eyebrow">AI · COMPUTER VISION · YOLOv8</div>
         <h1>{APP_NAME}</h1>
-        <p>Detect and label multiple objects in images, videos, live webcams, and automatic public-camera feeds using YOLOv8 and OpenCV.</p>
+        <p>Detect and label multiple objects in images, videos, live webcams, continuous stream URLs, and automatic public-camera feeds using YOLOv8 and OpenCV.</p>
         <div class="creator">Designed and developed by <span>{CREATOR}</span></div>
     </section>
     """,
@@ -506,7 +727,7 @@ with st.sidebar:
 
 mode = st.radio(
     "Input source",
-    ["Image", "Video", "Live Camera", "Public Cameras"],
+    ["Image", "Video", "Live Camera", "Live Stream URL", "Public Cameras"],
     horizontal=True,
     label_visibility="collapsed",
 )
@@ -517,8 +738,14 @@ elif mode == "Video":
     video_mode(detector, confidence, iou, selected_class_ids)
 elif mode == "Live Camera":
     live_mode(detector, confidence, iou, selected_class_ids)
+elif mode == "Live Stream URL":
+    live_stream_url_mode(detector, confidence, iou, selected_class_ids)
 else:
     public_camera_mode(detector, confidence, iou, selected_class_ids)
+
+if mode != "Live Stream URL" and st.session_state.get("live_stream_capture") is not None:
+    release_live_stream_capture()
+    st.session_state.live_stream_running = False
 
 st.markdown(
     f'<div class="footer"><strong>{APP_NAME}</strong> · © 2026 {CREATOR}</div>',
