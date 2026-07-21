@@ -3,7 +3,7 @@
 A multi-object detection application for images, uploaded videos, live browser-camera feeds, continuous remote stream URLs, and automatically refreshed public traffic-camera clips. It is built with Python, YOLOv8, OpenCV, NumPy, and Streamlit.
 
 **Designed and developed by Kedhar**
-
+[![Object Detection System by Kedhar](object-detection-image-mode.png)](https://kedhar-object-detection.streamlit.app)
 ## Features
 
 - Detects multiple objects in a single frame
