@@ -5,7 +5,11 @@ Created by Kedhar.
 
 from __future__ import annotations
 
+import io
 import tempfile
+import time
+import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 import av
@@ -25,6 +29,17 @@ MODEL_OPTIONS = {
     "YOLOv8 Small — balanced": "yolov8s.pt",
     "YOLOv8 Medium — more accurate": "yolov8m.pt",
 }
+PUBLIC_CAMERAS = {
+    "Piccadilly Circus": "00001.07450",
+    "Westminster Bridge / Waterloo Road": "00001.04244",
+    "Cromwell Road / Earls Court Road": "00001.06600",
+    "Blackheath Road / Greenwich High Road": "00001.03675",
+    "Romford Road / Tennyson Road": "00001.02151",
+    "A205 Tulse Hill / Thurlow Park Road": "00001.03758",
+    "A406 / A124 Barking": "00002.00882",
+    "A406 Billet Underpass": "00002.00865",
+}
+TFL_CAMERA_ROOT = "https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk"
 
 
 st.set_page_config(
@@ -90,6 +105,22 @@ def show_counts(class_counts: dict[str, int]) -> None:
     columns = st.columns(min(len(class_counts), 4))
     for index, (class_name, count) in enumerate(class_counts.items()):
         columns[index % len(columns)].metric(class_name.title(), count)
+
+
+def fetch_public_camera(camera_id: str) -> np.ndarray:
+    """Fetch the current public TfL JamCam image as a BGR array."""
+
+    cache_buster = int(time.time())
+    image_url = f"{TFL_CAMERA_ROOT}/{camera_id}.jpg?t={cache_buster}"
+    request = urllib.request.Request(
+        image_url,
+        headers={"User-Agent": "Kedhar-Object-Detection-System/1.0"},
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        image_bytes = response.read()
+
+    image_rgb = np.asarray(Image.open(io.BytesIO(image_bytes)).convert("RGB"))
+    return cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR)
 
 
 def image_mode(
@@ -253,12 +284,91 @@ def live_mode(
     )
 
 
+def public_camera_mode(
+    detector: ObjectDetector,
+    confidence: float,
+    iou: float,
+    class_ids: list[int] | None,
+) -> None:
+    st.subheader("Automatic public-camera detection")
+    st.caption(
+        "Select a London traffic camera. The latest public frame is fetched "
+        "and analysed automatically—no manual upload needed."
+    )
+
+    controls_a, controls_b = st.columns([2, 1])
+    camera_name = controls_a.selectbox(
+        "Public camera location",
+        options=list(PUBLIC_CAMERAS),
+        key="public_camera_location",
+    )
+    refresh_seconds = controls_b.selectbox(
+        "Refresh interval",
+        options=[15, 30, 60],
+        index=1,
+        format_func=lambda seconds: f"{seconds} seconds",
+        key="public_camera_refresh",
+    )
+    camera_id = PUBLIC_CAMERAS[camera_name]
+
+    @st.fragment(run_every=refresh_seconds)
+    def render_latest_frame() -> None:
+        try:
+            frame_bgr = fetch_public_camera(camera_id)
+            annotated_bgr, summary = detector.detect(
+                frame_bgr,
+                confidence=confidence,
+                iou=iou,
+                class_ids=class_ids,
+            )
+            captured_at = datetime.now(timezone.utc).strftime("%d %b %Y · %H:%M:%S UTC")
+
+            st.image(
+                cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB),
+                caption=f"{camera_name} · checked {captured_at}",
+                use_container_width=True,
+            )
+
+            metric_a, metric_b, metric_c = st.columns(3)
+            metric_a.metric("Objects in latest frame", summary.object_count)
+            metric_b.metric("Inference time", f"{summary.inference_ms:.0f} ms")
+            metric_c.metric("Automatic refresh", f"{refresh_seconds}s")
+            show_counts(summary.class_counts)
+
+            encoded, buffer = cv2.imencode(".png", annotated_bgr)
+            if encoded:
+                st.download_button(
+                    "Download latest detected frame",
+                    data=buffer.tobytes(),
+                    file_name="kedhar_public_camera_detection.png",
+                    mime="image/png",
+                    use_container_width=True,
+                    key=f"download_public_{camera_id}",
+                )
+        except Exception as error:
+            st.warning(
+                "This public camera is temporarily unavailable. Choose another "
+                f"location or try again shortly. Technical detail: {error}"
+            )
+
+    render_latest_frame()
+    st.caption(
+        "Near-live road imagery supplied by Transport for London JamCams. "
+        "Frames are analysed temporarily and are not stored by this application."
+    )
+    st.link_button(
+        "TfL open-data information",
+        "https://api-portal.tfl.gov.uk/",
+        use_container_width=True,
+    )
+
+
 st.markdown(
     f"""
     <section class="hero">
         <div class="eyebrow">AI · COMPUTER VISION · YOLOv8</div>
         <h1>{APP_NAME}</h1>
-        <p>Detect and label multiple objects in images, videos, and a live camera feed using YOLOv8 and OpenCV.</p>
+        <p>Detect and label multiple objects in images, videos, live webcams, and automatic public-camera feeds using YOLOv8 and OpenCV.</p>
         <div class="creator">Designed and developed by <span>{CREATOR}</span></div>
     </section>
     """,
@@ -291,7 +401,7 @@ with st.sidebar:
 
 mode = st.radio(
     "Input source",
-    ["Image", "Video", "Live Camera"],
+    ["Image", "Video", "Live Camera", "Public Cameras"],
     horizontal=True,
     label_visibility="collapsed",
 )
@@ -300,8 +410,10 @@ if mode == "Image":
     image_mode(detector, confidence, iou, selected_class_ids)
 elif mode == "Video":
     video_mode(detector, confidence, iou, selected_class_ids)
-else:
+elif mode == "Live Camera":
     live_mode(detector, confidence, iou, selected_class_ids)
+else:
+    public_camera_mode(detector, confidence, iou, selected_class_ids)
 
 st.markdown(
     f'<div class="footer"><strong>{APP_NAME}</strong> · © 2026 {CREATOR}</div>',
