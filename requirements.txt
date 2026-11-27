@@ -5,3 +5,5 @@ numpy>=1.24,<3
 Pillow>=10,<12
 streamlit-webrtc>=0.76,<1
 av>=15.1,<16
+ultralytics>=8.4.0
+lap>=0.5.12
